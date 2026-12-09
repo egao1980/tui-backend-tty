@@ -1,7 +1,7 @@
 (defsystem "tui-backend-tty"
   :version "0.1.1"
   :description "tui-protocol backend on the real terminal: termios raw mode and SIGWINCH (Unix), console VT mode (Windows), CFFI into the system libraries"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ("tui-protocol" "cffi" "bordeaux-threads")
   :serial t
