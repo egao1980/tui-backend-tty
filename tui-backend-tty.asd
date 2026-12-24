@@ -15,7 +15,7 @@
   :in-order-to ((test-op (test-op "tui-backend-tty/tests"))))
 
 (defsystem "tui-backend-tty/tests"
-  :depends-on ("tui-backend-tty" "pty-backend-native" "uiop" "rove")
+  :depends-on ("tui-backend-tty" "pty-backend-native" "uiop" (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2"))
   :pathname "tests"
   :serial t
   :components ((:file "package")
