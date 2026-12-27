@@ -102,23 +102,198 @@
   (tui:run-tui (make-instance 'probe) :backend (tty:make-tty-backend))
   (report :stopped :state (tty-state)))
 
+;;; ------------------------------------------------------------------
+;;; BACKEND-WAKE (#10)
+
+(defun now-ms ()
+  "The finer clock: on Unix GET-INTERNAL-REAL-TIME moves in steps of 4 ms on SBCL,
+on Windows the time of day moves in larger ones."
+  #+windows (/ (get-internal-real-time) (/ internal-time-units-per-second 1000d0))
+  #-windows (multiple-value-bind (seconds microseconds) (sb-ext:get-time-of-day)
+              (+ (* 1000d0 (mod seconds 1000000)) (/ microseconds 1000d0))))
+
+(defun ms-since (start)
+  (- (now-ms) start))
+
+(defun timed-read (backend timeout)
+  "→ (<octets read, NIL at the end of input> <ms>)"
+  (let* ((start (now-ms))
+         (octets (tui:backend-read backend :timeout timeout)))
+    (list (and octets (length octets)) (ms-since start))))
+
+(defun open-descriptors ()
+  "The number of open file descriptors on Linux, else NIL."
+  #+linux (length (directory "/proc/self/fd/*" :resolve-symlinks nil))
+  #-linux nil)
+
+(defun wake-storm (backend)
+  "Wakes from four threads while BACKEND is started, read and stopped.
+→ the conditions the wakers met."
+  (let* ((over nil)
+         (problems '())
+         (wakers (loop repeat 4
+                       collect (bt2:make-thread
+                                (lambda ()
+                                  (handler-case
+                                      (loop until over do (tui:backend-wake backend))
+                                    (error (c) (push (princ-to-string c) problems))))
+                                :name "waker"))))
+    (unwind-protect
+         (loop repeat 25
+               do (tui:backend-start backend)
+                  (loop repeat 20 do (tui:backend-read backend :timeout 5))
+                  (tui:backend-stop backend))
+      (setf over t)
+      (mapc #'bt2:join-thread wakers))
+    problems))
+
+(defun run-wakes ()
+  (let ((b (tty:make-tty-backend)))
+    (tui:backend-wake b)
+    (tui:backend-start b)
+    (unwind-protect
+         (progn
+           (report :wake-before-start :read (timed-read b 5))
+           (loop repeat 3 do (tui:backend-wake b))
+           (report :wake-before-read :read (timed-read b 5))
+           ;; A Windows console may have records of its own to hand over.
+           (report :then-waits :ok (loop repeat 20
+                                         thereis (<= 150 (second (timed-read b 0.2)))))
+           (let ((thread (bt2:make-thread (lambda () (sleep 0.2) (tui:backend-wake b)))))
+             (report :wake-while-reading :read (timed-read b 5))
+             (bt2:join-thread thread)))
+      (tui:backend-stop b))
+    (tui:backend-wake b)
+    (tui:backend-stop b)
+    (let* ((before (open-descriptors))
+           (start (now-ms))
+           (problems (wake-storm b)))
+      (report :storm :problems problems :ms (ms-since start)
+              :descriptors (list before (open-descriptors))))
+    (report :stopped :state (tty-state))))
+
+(defclass pinger ()
+  ((delays :initform '() :accessor pinger-delays)))
+
+(defmethod tui:tui-init ((p pinger))
+  (values 0 (tui:task (lambda ()
+                        (dotimes (i 40 :done)
+                          (sleep 0.063)
+                          (tui:tui-send (list :ping (now-ms))))))))
+
+(defmethod tui:tui-update ((p pinger) model message)
+  (typecase message
+    ((eql :done) (values model :quit))
+    (cons (push (ms-since (second message)) (pinger-delays p))
+          (values (1+ model) nil))
+    (t (values model nil))))
+
+(defmethod tui:tui-view ((p pinger) model canvas)
+  (tui:draw-text canvas 0 0 (format nil "~D" model)))
+
+(defun run-pings ()
+  (let ((p (make-instance 'pinger)))
+    (tui:run-tui p :backend (tty:make-tty-backend))
+    (report :pings :delays (sort (copy-list (pinger-delays p)) #'<))))
+
+;;; ------------------------------------------------------------------
+;;; Native stderr (#5): what C code and child processes write there.
+
+#-windows
+(progn
+  (cffi:defcfun ("write" %write) :ssize (fd :int) (buf :pointer) (n :size))
+  (defun native-stderr (text)
+    (cffi:with-foreign-string ((p n) text :null-terminated-p nil)
+      (%write 2 p n)))
+  (defun child-stderr (text)
+    (uiop:run-program (list "sh" "-c" "echo \"$0\" >&2" text) :error-output :interactive)))
+
+#+windows
+(progn
+  (cffi:defcfun ("GetStdHandle" %get-std-handle) :pointer (which :uint32))
+  (cffi:defcfun ("WriteFile" %write-file) :int
+    (handle :pointer) (buffer :pointer) (count :uint32) (written :pointer) (overlapped :pointer))
+  (defun native-stderr (text)
+    (cffi:with-foreign-string ((p n) text :null-terminated-p nil)
+      (cffi:with-foreign-object (written :uint32)
+        (%write-file (%get-std-handle #xFFFFFFF4) p n written (cffi:null-pointer)))))
+  (defun child-stderr (text)
+    (uiop:run-program (format nil "cmd.exe /c echo ~A 1>&2" text) :error-output :interactive))
+  (defun crt-stderr (library text)
+    "Write through fd 2 of a C runtime, as a C library does."
+    (cffi:load-foreign-library library)
+    (cffi:with-foreign-string ((p n) text :null-terminated-p nil)
+      (cffi:foreign-funcall-pointer
+       (cffi:foreign-funcall "GetProcAddress"
+                             :pointer (cffi:foreign-funcall "GetModuleHandleA" :string library :pointer)
+                             :string "_write" :pointer)
+       () :int 2 :pointer p :unsigned-int n :int))))
+
+(defclass noisy (probe) ())
+
+(defun make-noise (when)
+  (native-stderr (format nil "~A-NATIVE " when))
+  #+windows (crt-stderr "ucrtbase.dll" (format nil "~A-UCRT " when))
+  #+windows (crt-stderr "msvcrt.dll" (format nil "~A-MSVCRT " when))
+  (format *error-output* "~A-LISP " when)
+  (finish-output *error-output*)
+  (child-stderr (format nil "~A-CHILD" when)))
+
+(defmethod tui:tui-init ((p noisy))
+  (make-noise "DURING")
+  (call-next-method))
+
+(defun stderr-path ()
+  (concatenate 'string *report* ".stderr"))
+
+(defun run-noisy (&rest options)
+  (make-noise "BEFORE")
+  (unwind-protect
+       (tui:run-tui (make-instance 'noisy)
+                    :backend (apply #'tty:make-tty-backend :stderr (stderr-path) options))
+    (make-noise "AFTER"))
+  (report :stopped :state (tty-state)))
+
+(defun run-bad-stderr ()
+  (let ((b (tty:make-tty-backend
+            :stderr (concatenate 'string *report* ".missing/stderr"))))
+    (handler-case (tui:backend-start b)
+      (tty:tty-stderr-error (c)
+        (report :refused :path (namestring (tty:tty-stderr-error-path c))
+                :message (princ-to-string c)
+                :active (tty:tty-backend-active-p b) :state (tty-state))))
+    (handler-bind ((tty:tty-stderr-error #'continue))
+      (tui:backend-start b))
+    (report :continued :active (tty:tty-backend-active-p b))
+    (tui:backend-stop b)
+    (report :stopped :state (tty-state))))
+
 (defun main (mode report)
-  "MODE: :STATE (report the terminal state only), :RUN (run the probe and
-report how it ended), :UNCAUGHT (run the probe; a crash kills the process)."
+  "MODE: :STATE (report the terminal state only), :SIZE (TERMINAL-SIZE without
+a backend), :RUN (run the probe and report how it ended), :UNCAUGHT (run the
+probe; a crash kills the process), :WAKES, :PINGS, :NOISY / :NOISY-UNCAUGHT /
+:NOISY-ON-STDERR (native stderr to a file), :BAD-STDERR (a file that does not
+open)."
   (setf *report* report)
-  (ecase mode
-    (:state
-     (report :before :state (tty-state)))
-    (:run
-     (report :before :state (tty-state) :available (available))
-     (handler-case (run-probe)
-       (tty:tty-not-a-terminal (c)
-         (report :not-a-terminal :stream (tty:tty-not-a-terminal-stream c)
-                                 :backend-error-p (typep c 'tui:tui-backend-error)))
-       (error (c)
-         (report :error :type (string (type-of c)) :message (princ-to-string c)
-                        :state (tty-state)))))
-    (:uncaught
-     (report :before :state (tty-state) :available (available))
-     (run-probe)))
+  (flet ((guarded (function)
+           (handler-case (funcall function)
+             (tty:tty-not-a-terminal (c)
+               (report :not-a-terminal :stream (tty:tty-not-a-terminal-stream c)
+                       :backend-error-p (typep c 'tui:tui-backend-error)))
+             (error (c)
+               (report :error :type (string (type-of c)) :message (princ-to-string c)
+                       :state (tty-state))))))
+    (unless (eq mode :state)
+      (report :before :state (tty-state) :available (available)))
+    (ecase mode
+      (:state (report :before :state (tty-state)))
+      (:size (report :size :size (multiple-value-list (tty:terminal-size))))
+      (:run (guarded #'run-probe))
+      (:uncaught (run-probe))
+      (:wakes (guarded #'run-wakes))
+      (:pings (guarded #'run-pings))
+      (:noisy (guarded #'run-noisy))
+      (:noisy-uncaught (run-noisy))
+      (:noisy-on-stderr (guarded (lambda () (run-noisy :output 2))))
+      (:bad-stderr (guarded #'run-bad-stderr))))
   (report :exit))

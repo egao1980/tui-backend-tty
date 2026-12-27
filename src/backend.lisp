@@ -16,6 +16,9 @@
    (output :initarg :output :initform nil :reader tty-backend-output
            :documentation "Unix: output fd (NIL = 1). Windows: console output handle
 (NIL = GetStdHandle(STD_OUTPUT_HANDLE), CONOUT$ when that is NULL/invalid).")
+   (stderr :initarg :stderr :initform nil :reader tty-backend-stderr
+           :documentation "File for standard error while the backend owns the
+terminal, or NIL to leave it alone.")
    (active :initform nil :accessor %active
            :documentation "True between a successful BACKEND-START and BACKEND-STOP.")
    (in :initform nil :accessor %in :documentation "Input fd / handle resolved at start.")
@@ -24,6 +27,8 @@
           :documentation "Handles opened by start (Windows CONIN$ / CONOUT$), closed by stop.")
    (saved :initform nil :accessor %saved
           :documentation "Terminal state saved at start: termios octets or console modes + code pages.")
+   (saved-stderr :initform nil :accessor %saved-stderr
+                 :documentation "What %OS-REDIRECT-STDERR gave at start, or NIL.")
    (exit-hook :initform nil :accessor %exit-hook
               :documentation "The closure this backend pushed onto the exit hooks, or NIL.")
    (watching :initform nil :accessor %watching
@@ -31,15 +36,24 @@
    (resize-seen :initform 0 :accessor %resize-seen :type fixnum
                 :documentation "*RESIZE-GENERATION* as last seen by BACKEND-READ.")
    (read-state :initform (list nil) :reader %read-state
-               :documentation "Per-OS read state (Windows: a pending high surrogate)."))
+               :documentation "Per-OS read state (Windows: a pending high surrogate).")
+   (wake-lock :initform (bt2:make-lock :name "tty-wake") :reader %wake-lock
+              :documentation "Guards WAKER and WOKEN.")
+   (waker :initform nil :accessor %waker
+          :documentation "What BACKEND-WAKE signals and the read waits on, while started.")
+   (woken :initform nil :accessor %woken
+          :documentation "True from a wake until a BACKEND-READ returns."))
   (:documentation "The real controlling terminal: raw mode + SIGWINCH on Unix,
 console VT mode on Windows. Restores the saved terminal state on BACKEND-STOP,
 on any unwind out of RUN-TUI, and from an exit hook."))
 
-(defun make-tty-backend (&key input output)
+(defun make-tty-backend (&key input output stderr)
   "→ a TTY-BACKEND on INPUT / OUTPUT (default: standard input and output).
-Nothing touches the terminal until BACKEND-START."
-  (make-instance 'tty-backend :input input :output output))
+STDERR, a pathname or native namestring: while the backend owns the terminal,
+what the process and its children write to standard error is appended to that
+file instead of drawn over the screen. Nothing touches the terminal until
+BACKEND-START."
+  (make-instance 'tty-backend :input input :output output :stderr stderr))
 
 (defun tty-backend-active-p (backend)
   "True while BACKEND holds the terminal (started and not yet stopped)."
@@ -56,6 +70,18 @@ signals for a non-terminal."
                 (and (%os-terminal-p in) (%os-terminal-p out) t)
              (when out-owned (%os-close out))))
       (when in-owned (%os-close in)))))
+
+(defun terminal-size (&key output)
+  "→ (values cols rows) of the terminal on OUTPUT (default: standard output), or
+NIL when that is not a terminal or does not know its size. Needs no started
+backend."
+  (multiple-value-bind (out owned) (%os-open output :output)
+    (unwind-protect
+         (when (%os-terminal-p out)
+           (multiple-value-bind (cols rows) (%os-size nil out)
+             (when (and (plusp cols) (plusp rows))
+               (values cols rows))))
+      (when owned (%os-close out)))))
 
 ;;; ------------------------------------------------------------------
 ;;; Resize watcher: one SIGWINCH handler shared by all active backends,
@@ -110,6 +136,37 @@ signals for a non-terminal."
   nil)
 
 ;;; ------------------------------------------------------------------
+;;; Standard error off the screen (the :STDERR option)
+
+(defun %flush-stderr ()
+  "Text still in a Lisp buffer belongs to where standard error points now."
+  (dolist (stream (list *error-output* #+sbcl sb-sys:*stderr*))
+    (handler-case (finish-output stream)
+      (stream-error () nil))))
+
+(defun %redirect-stderr (b)
+  (let ((file (tty-backend-stderr b)))
+    (when file
+      (with-simple-restart (continue "Start with standard error as it is.")
+        (%flush-stderr)
+        (let ((saved (%os-redirect-stderr
+                      (uiop:native-namestring
+                       (merge-pathnames (if (stringp file)
+                                            (uiop:parse-native-namestring file)
+                                            file))))))
+          (setf (%saved-stderr b) saved
+                (%in b) (%os-screen (%in b) saved)
+                (%out b) (%os-screen (%out b) saved))))))
+  nil)
+
+(defun %restore-stderr (b)
+  (let ((saved (shiftf (%saved-stderr b) nil)))
+    (when saved
+      (%flush-stderr)
+      (%os-restore-stderr saved)))
+  nil)
+
+;;; ------------------------------------------------------------------
 ;;; Lifecycle
 
 (defun %teardown (b)
@@ -127,6 +184,8 @@ it is still a terminal (a hung-up terminal has nothing left to restore)."
         (when saved
           (multiple-value-bind (code operation) (%os-restore in out saved)
             (and code (%os-terminal-p in) (values code operation))))
+      (%restore-stderr b)
+      (%remove-waker b)
       (dolist (h (shiftf (%owned b) '()))
         (%os-close h)))))
 
@@ -151,6 +210,8 @@ it is still a terminal (a hung-up terminal has nothing left to restore)."
              (error 'tty-not-a-terminal :stream :input :cause "input is not a terminal"))
            (unless (%os-terminal-p (%out b))
              (error 'tty-not-a-terminal :stream :output :cause "output is not a terminal"))
+           (%redirect-stderr b)
+           (%install-waker b)
            ;; 2. Save. 3. Raw. 4. Resize watcher. 5. Exit hook. 6. Active.
            (let ((saved (%os-save (%in b) (%out b))))
              (setf (%saved b) saved)
@@ -181,8 +242,45 @@ it is still a terminal (a hung-up terminal has nothing left to restore)."
            :cause (format nil "tui-backend-tty: ~(~A~) on a backend that is not started"
                           operation))))
 
+;;; ------------------------------------------------------------------
+;;; Wakes. WOKEN outlives a stop, so a wake while the terminal is away (or not
+;;; taken yet) ends the first read after the next start. Whatever makes a read
+;;; return uses the wake up: the caller looks at its messages after every read,
+;;; and a wake left over would make the next read look like a timeout, on which
+;;; RUN-TUI takes a half-received escape sequence for the Escape key.
+
+(defun %install-waker (b)
+  (let ((waker (%os-make-waker)))
+    (bt2:with-lock-held ((%wake-lock b))
+      (setf (%waker b) waker)
+      (when (%woken b) (%os-signal-waker waker))))
+  nil)
+
+(defun %remove-waker (b)
+  (bt2:with-lock-held ((%wake-lock b))
+    (let ((waker (shiftf (%waker b) nil)))
+      (when waker (%os-close-waker waker))))
+  nil)
+
+(defun %use-up-wake (b)
+  (bt2:with-lock-held ((%wake-lock b))
+    (when (%waker b) (%os-clear-waker (%waker b)))
+    (setf (%woken b) nil))
+  nil)
+
+(defmethod tui:backend-wake ((b tty-backend))
+  "End the current BACKEND-READ, or the next one when none is running."
+  (bt2:with-lock-held ((%wake-lock b))
+    (unless (%woken b)
+      ;; Signal first: a thread stopped in between leaves a wake too many, not
+      ;; one that never arrives.
+      (when (%waker b) (%os-signal-waker (%waker b)))
+      (setf (%woken b) t)))
+  nil)
+
 (defmethod tui:backend-read ((b tty-backend) &key timeout)
-  "→ octets, an empty vector on timeout or when a resize arrived, NIL at EOF."
+  "→ octets, an empty vector on timeout, after a wake or when a resize arrived,
+NIL at EOF."
   (%require-active b :read)
   (let ((deadline (and timeout
                        (+ (get-internal-real-time)
@@ -190,16 +288,21 @@ it is still a terminal (a hung-up terminal has nothing left to restore)."
     (loop
       (when (/= (%resize-seen b) *resize-generation*)
         (setf (%resize-seen b) *resize-generation*)
+        (%use-up-wake b)
         (return (%empty)))
       (let ((slice (if deadline
                        (min +read-slice+
                             (max 0 (/ (- deadline (get-internal-real-time))
                                       internal-time-units-per-second)))
                        +read-slice+)))
-        (when (%os-wait-input (%in b) slice)
-          (return (%os-read (%in b) (%read-state b))))
-        (when (and deadline (>= (get-internal-real-time) deadline))
-          (return (%empty)))))))
+        (ecase (%os-wait (%in b) (%waker b) slice)
+          (:input (return (prog1 (%os-read (%in b) (%read-state b))
+                            (%use-up-wake b))))
+          (:wake (%use-up-wake b)
+                 (return (%empty)))
+          ((nil) (when (and deadline (>= (get-internal-real-time) deadline))
+                   (%use-up-wake b)
+                   (return (%empty)))))))))
 
 (defmethod tui:backend-write ((b tty-backend) octets)
   (%require-active b :write)

@@ -75,7 +75,7 @@
       (string-trim '(#\Space #\Tab #\Newline #\Return) (uiop:read-file-string file)))))
 
 (defun delete-report (path)
-  (dolist (suffix '("" ".before" ".after" ".code"))
+  (dolist (suffix '("" ".before" ".after" ".code" ".stderr"))
     (uiop:delete-file-if-exists (concatenate 'string path suffix))))
 
 ;;; ------------------------------------------------------------------
@@ -135,12 +135,14 @@ backend failed) drops the write, so the test reports its assertions."
 
 (defun spawn-child (mode &key (cols 80) (rows 24) wrap)
   "Start the child on a COLS × ROWS pty. WRAP (Unix): run it under sh, which
-saves `stty -g` to <report>.before / .after and the exit code to .code."
+saves `stty -g` to <report>.before / .after and the exit code to .code; a
+string is a command that sh runs before that."
   (let* ((report (fresh-report-path))
          (argv (child-argv mode report))
          (command (if wrap
                       (list* "sh" "-c"
-                             "stty -g > \"$0.before\"; \"$@\"; echo $? > \"$0.code\"; stty -g > \"$0.after\""
+                             (format nil "~@[~A; ~]stty -g > \"$0.before\"; \"$@\"; echo $? > \"$0.code\"; stty -g > \"$0.after\""
+                                     (and (stringp wrap) wrap))
                              report argv)
                       argv)))
     (make-child :pty (pp:spawn-pty command :cols cols :rows rows) :report report)))

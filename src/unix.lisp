@@ -20,6 +20,14 @@
 (cffi:defcfun ("read" %read) :long (fd :int) (buf :pointer) (count :unsigned-long))
 (cffi:defcfun ("write" %write) :long (fd :int) (buf :pointer) (count :unsigned-long))
 
+(cffi:defcfun ("pipe" %pipe) :int (fds :pointer))
+(cffi:defcfun ("select" %select) :int
+  (nfds :int) (readable :pointer) (writable :pointer) (exceptional :pointer) (timeout :pointer))
+
+(cffi:defcfun ("close" %close) :int (fd :int))
+(cffi:defcfun ("dup" %dup) :int (fd :int))
+(cffi:defcfun ("dup2" %dup2) :int (from :int) (to :int))
+
 ;;; ioctl is variadic. On Apple arm64 variadic arguments are passed on the
 ;;; stack, while CFFI on SBCL makes a fixed-argument call. Six padding words
 ;;; fill x2..x7, so ARG lands in the first stack slot, where ioctl reads its
@@ -38,6 +46,26 @@
 (defun %ioctl (fd request ptr)
   #+(and darwin arm64) (%ioctl-ptr fd request 0 0 0 0 0 0 ptr)
   #-(and darwin arm64) (%ioctl-ptr fd request ptr))
+
+;;; open is variadic too: its mode goes where Apple arm64 looks for it.
+#+(and darwin arm64)
+(cffi:defcfun ("open" %open-mode) :int
+  (path :string) (flags :int)
+  (pad0 :unsigned-long) (pad1 :unsigned-long) (pad2 :unsigned-long)
+  (pad3 :unsigned-long) (pad4 :unsigned-long) (pad5 :unsigned-long)
+  (mode :unsigned-long))
+#-(and darwin arm64)
+(cffi:defcfun ("open" %open-mode) :int (path :string) (flags :int) (mode :unsigned-int))
+
+(defun %open-to-append (path)
+  "open(2) PATH for appending, made with mode 0600 when missing. → fd or -1."
+  (let ((flags (logior 1                                  ; O_WRONLY
+                       #+linux #o2100 #-linux #x208)))    ; O_CREAT | O_APPEND
+    #+(and darwin arm64) (%open-mode path flags 0 0 0 0 0 0 #o600)
+    #-(and darwin arm64) (%open-mode path flags #o600)))
+
+(defun %close-on-exec (fd)
+  (%ioctl fd #+linux #x5451 #-linux #x20006601 (cffi:null-pointer))) ; FIOCLEX
 
 ;;; errno is a thread-local lvalue behind a libc function: __errno_location
 ;;; (glibc, musl), __error (macOS, FreeBSD), __errno (OpenBSD, NetBSD, Bionic).
@@ -131,10 +159,56 @@ never sets PENDIN; there the wait is a no-op."
     (values (cffi:mem-aref ws :unsigned-short 1)    ; ws_col
             (cffi:mem-aref ws :unsigned-short 0)))) ; ws_row
 
-(defun %os-wait-input (in seconds)
-  "True when IN is readable within SECONDS."
-  #+sbcl (sb-sys:wait-until-fd-usable in :input seconds nil)
-  #-sbcl (progn (sleep seconds) t))
+;;; The waker is a pipe that select(2) watches next to the input. (poll(2) does
+;;; not take terminals on every macOS.) It holds a byte or two at most, so
+;;; writing to it never blocks.
+
+(defun %os-make-waker ()
+  "→ (read-fd . write-fd)"
+  (cffi:with-foreign-object (fds :int 2)
+    (when (minusp (%pipe fds)) (%sys-error :pipe (%errno)))
+    (let ((in (cffi:mem-aref fds :int 0)) (out (cffi:mem-aref fds :int 1)))
+      (%close-on-exec in)
+      (%close-on-exec out)
+      (cons in out))))
+
+(defun %os-signal-waker (waker)
+  (cffi:with-foreign-object (byte :uint8)
+    (setf (cffi:mem-ref byte :uint8) 0)
+    (loop while (and (minusp (%write (cdr waker) byte 1)) (eql (%errno) +eintr+)))))
+
+(defun %os-clear-waker (waker)
+  (when (eq :input (%os-wait (car waker) nil 0))
+    (cffi:with-foreign-pointer (p 64)
+      (%read (car waker) p 64))))
+
+(defun %os-close-waker (waker)
+  (%close (car waker))
+  (%close (cdr waker)))
+
+(defun %os-wait (in waker seconds)
+  "Wait up to SECONDS. → :INPUT when IN is readable, else :WAKE when WAKER (may
+be NIL) was signalled, else NIL (also when a signal cut the wait short)."
+  (let* ((bits (* 8 (cffi:foreign-type-size :unsigned-long)))
+         (wake (and waker (car waker)))
+         (words (ceiling (max 1024 (1+ (max in (or wake 0)))) bits)))
+    (cffi:with-foreign-objects ((set :unsigned-long words) (timeval :long 2))
+      (flet ((word (fd) (cffi:mem-aref set :unsigned-long (floor fd bits))))
+        (dotimes (i words) (setf (cffi:mem-aref set :unsigned-long i) 0))
+        (dolist (fd (if wake (list in wake) (list in)))
+          (setf (cffi:mem-aref set :unsigned-long (floor fd bits))
+                (logior (word fd) (ash 1 (mod fd bits)))))
+        (multiple-value-bind (whole part) (floor (round (* seconds 1000000)) 1000000)
+          (setf (cffi:mem-aref timeval :long 0) whole
+                (cffi:mem-aref timeval :long 1) part))
+        (let ((n (%select (1+ (max in (or wake 0)))
+                          set (cffi:null-pointer) (cffi:null-pointer) timeval)))
+          (cond ((minusp n)
+                 (let ((e (%errno)))
+                   (unless (eql e +eintr+) (%sys-error :select e))))
+                ((zerop n) nil)
+                ((logbitp (mod in bits) (word in)) :input)
+                (t :wake)))))))
 
 (defun %os-read (in state)
   "One read(2) of up to +READ-SIZE+ octets → octets, empty (EINTR) or NIL (EOF).
@@ -170,3 +244,36 @@ writes signal TTY-SYSTEM-ERROR (see %WRITE-FULLY)."
                                :write)
                  (incf off chunk)))))
   nil)
+
+;;; Standard error: fd 2 points at the file meanwhile, so everything that
+;;; writes there follows, Lisp streams and child processes included.
+
+(defun %os-redirect-stderr (path)
+  "Send fd 2 to PATH. → the fd of the old one, :CLOSED when there was none."
+  (let* ((copy (%dup 2))
+         (saved (if (minusp copy) :closed copy))
+         (fd (%open-to-append path))
+         (code (and (minusp fd) (%errno))))
+    (flet ((fail (operation code)
+             (unless (eq saved :closed) (%close saved))
+             (%stderr-error path operation code)))
+      (when code (fail :open code))
+      (unless (eq saved :closed) (%close-on-exec saved))
+      ;; With fd 2 closed, open may have given it out itself.
+      (unless (= fd 2)
+        (setf code (and (minusp (%dup2 fd 2)) (%errno)))
+        (%close fd)
+        (when code (fail :dup2 code))))
+    saved))
+
+(defun %os-restore-stderr (saved)
+  "Undo %OS-REDIRECT-STDERR. Never signals."
+  (cond ((eq saved :closed) (%close 2))
+        (t (%dup2 saved 2)
+           (%close saved)))
+  nil)
+
+(defun %os-screen (fd saved)
+  "Where the terminal behind FD is while standard error is redirected: a screen
+on fd 2 moved to SAVED."
+  (if (and (eql fd 2) (integerp saved)) saved fd))

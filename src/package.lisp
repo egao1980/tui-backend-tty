@@ -8,4 +8,8 @@
    ;; backend
    #:tty-backend #:make-tty-backend
    #:tty-backend-input #:tty-backend-output #:tty-backend-active-p
-   #:tty-available-p))
+   #:tty-available-p
+   #:terminal-size
+   #:tty-backend-stderr
+   #:tty-stderr-error
+   #:tty-stderr-error-path))
