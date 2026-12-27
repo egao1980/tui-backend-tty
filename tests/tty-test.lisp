@@ -162,3 +162,138 @@
         (ok (and before (plusp (length before))) "state saved before")
         (ok (and started (equal before after))
             (format nil "restored after the crash: ~S vs ~S" before after))))))
+
+;;; ------------------------------------------------------------------
+;;; #10: BACKEND-WAKE. The reads ask for 5 s, so one that returns within 3 was
+;;; woken, whatever the machine's load.
+
+(defun report-value (child key indicator)
+  (getf (rest (wait-report child key :timeout *startup-timeout*)) indicator))
+
+(deftest a-wake-ends-a-read
+  (with-child (c :wakes)
+    (let ((before (wait-report c :before :timeout *startup-timeout*)))
+      (dolist (key '(:wake-before-start :wake-before-read :wake-while-reading))
+        (destructuring-bind (&optional length (ms 1e9)) (report-value c key :read)
+          (ok (and (eql 0 length) (< ms 3000)) (format nil "~(~A~): ~S after ~,1F ms" key length ms))))
+      (ok (report-value c :then-waits :ok) "a wake counts once")
+      (let ((storm (rest (wait-report c :storm :timeout 60))))
+        (ok storm "wakes during start, read and stop do not hang")
+        (ng (getf storm :problems) (format nil "no errors: ~S" (getf storm :problems)))
+        (destructuring-bind (&optional before after) (getf storm :descriptors)
+          (ok (eql before after) (format nil "open descriptors ~S, then ~S" before after))))
+      (let ((stopped (wait-report c :stopped)))
+        (ok (equal (state-key (state-of stopped)) (state-key (state-of before))) "restored")))
+    (ok (eql 0 (finish-child c)) "child exits 0")))
+
+(deftest a-sent-message-does-not-wait-for-the-poll
+  (with-child (c :pings)
+    (let* ((delays (report-value c :pings :delays))
+           (median (and delays (nth (floor (length delays) 2) delays))))
+      (ok (= 40 (length delays)) "every message arrived")
+      (when median
+        (format t "~&tui-send to tui-update, ms: min ~,2F median ~,2F max ~,2F~%"
+                (first delays) median (first (last delays))))
+      ;; The poll alone gives about 25 ms (0 to 50).
+      (ok (and median (< median 15)) (format nil "median ~,2F ms" median)))
+    (ok (eql 0 (finish-child c)))))
+
+;;; ------------------------------------------------------------------
+;;; #11: TERMINAL-SIZE
+
+(deftest terminal-size-without-a-backend
+  (with-child (c :size :cols 91 :rows 27)
+    (ok (equal '(91 27) (report-value c :size :size)))
+    (ok (eql 0 (finish-child c)))))
+
+#-windows
+(deftest terminal-size-is-nil-when-the-terminal-has-none
+  (with-child (c :size :wrap "stty cols 0 rows 0")
+    (ok (equal '(nil) (report-value c :size :size)))
+    (ok (eql 0 (finish-child c)))))
+
+(deftest terminal-size-is-nil-without-a-terminal
+  (let ((report (fresh-report-path)))
+    (unwind-protect
+         (progn
+           (uiop:run-program (child-argv :size report) :input nil :output :string
+                                                       :error-output :string :ignore-error-status t)
+           (ok (equal '(:size :size (nil)) (assoc :size (read-report report)))))
+      (delete-report report))))
+
+;;; ------------------------------------------------------------------
+;;; #5: native stderr
+
+(defun noise-file (child)
+  (or (report-file (child-report child) ".stderr") ""))
+
+(defun check-noise (child)
+  "BEFORE and AFTER went to the terminal, DURING to the file, from every writer."
+  ;; What a child wrote just before it exited may still be unread.
+  (loop repeat 40 until (child-eof child) do (drain child))
+  (dolist (writer '("NATIVE" #+windows "UCRT" #+windows "MSVCRT" "LISP" "CHILD"))
+    (flet ((screen (when) (search (format nil "~A-~A" when writer) (child-output child)))
+           (file (when) (search (format nil "~A-~A" when writer) (noise-file child))))
+      (ok (and (screen "BEFORE") (screen "AFTER")) (format nil "~A on the screen outside the run" writer))
+      (ng (screen "DURING") (format nil "~A off the screen during it" writer))
+      (ok (and (file "DURING") (not (file "BEFORE")) (not (file "AFTER")))
+          (format nil "~A in the file only during it: ~S" writer (noise-file child))))))
+
+(defun private-file-p (path)
+  "Only its owner may open PATH."
+  #-windows
+  (eql 0 (search "-rw-------" (uiop:run-program (list "ls" "-l" path) :output :string)))
+  #+windows
+  (let ((rules (uiop:run-program (list "icacls" path) :output :string)))
+    ;; One rule, full access, and none that came from the directory (I).
+    (and (= 1 (count #\: (subseq rules (search ":(" rules))))
+         (search ":(F)" rules)
+         (not (search "(I)" rules)))))
+
+(deftest stderr-goes-to-the-file-while-the-tui-runs
+  (with-child (c :noisy)
+    (ok (wait-report c :started :timeout *startup-timeout*))
+    (ok (wait-output c "READY 80x24") "the screen still works")
+    (ok (private-file-p (concatenate 'string (child-report c) ".stderr"))
+        "readable by its user only")
+    (type-keys c "q")
+    (ok (wait-report c :stopped))
+    (ok (eql 0 (finish-child c)))
+    (check-noise c)))
+
+(deftest stderr-comes-back-after-an-error
+  (with-child (c :noisy)
+    (ok (wait-report c :started :timeout *startup-timeout*))
+    (type-keys c "x")
+    (ok (wait-report c :error :test (lambda (p) (equal (getf p :message) "probe crash"))))
+    (ok (eql 0 (finish-child c)))
+    (check-noise c)))
+
+(deftest stderr-comes-back-when-the-process-dies
+  (with-child (c :noisy-uncaught)
+    (ok (wait-report c :started :timeout *startup-timeout*))
+    (type-keys c "x")
+    (ok (eql 1 (finish-child c :timeout 60)) "dies with status 1")
+    (ok (search "probe crash" (noise-file c)) "its last words are in the file, not lost with the screen")
+    (check-noise c)))
+
+#-windows
+(deftest a-screen-on-stderr-stays-on-the-terminal
+  ;; A program whose standard output is data draws on fd 2.
+  (with-child (c :noisy-on-stderr)
+    (ok (wait-report c :started :timeout *startup-timeout*))
+    (ok (wait-output c "READY 80x24") "the frame is on the terminal")
+    (type-keys c "q")
+    (ok (eql 0 (finish-child c)))
+    (ng (search "READY" (noise-file c)) "and not in the file")
+    (check-noise c)))
+
+(deftest a-stderr-file-that-does-not-open
+  (with-child (c :bad-stderr)
+    (let ((before (wait-report c :before :timeout *startup-timeout*))
+          (refused (wait-report c :refused)))
+      (ok (search ".missing" (getf (rest refused) :path)) (format nil "~S" refused))
+      (ng (getf (rest refused) :active) "not started")
+      (ok (equal (state-key (state-of refused)) (state-key (state-of before))) "nothing changed"))
+    (ok (report-value c :continued :active) "CONTINUE starts without the file")
+    (ok (eql 0 (finish-child c)))))

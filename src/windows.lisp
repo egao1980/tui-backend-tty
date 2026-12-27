@@ -6,14 +6,23 @@
 
 (cffi:define-foreign-library kernel32
   (:windows "kernel32.dll"))
+
+(cffi:define-foreign-library advapi32
+  (:windows "advapi32.dll"))
 (cffi:use-foreign-library kernel32)
+
+(cffi:use-foreign-library advapi32)
 
 (defconstant +std-input-handle+ -10)
 (defconstant +std-output-handle+ -11)
+
+(defconstant +std-error-handle+ -12)
 (defconstant +generic-read-write+ #xC0000000)
 (defconstant +file-share-read-write+ 3)
 (defconstant +open-existing+ 3)
 (defconstant +wait-object-0+ 0)
+
+(defconstant +wait-failed+ #xFFFFFFFF)
 (defconstant +utf-8-code-page+ 65001)
 (defconstant +input-mode-clear+ #x7 "ENABLE_PROCESSED_INPUT|LINE_INPUT|ECHO_INPUT")
 (defconstant +input-mode-set+ #x208 "ENABLE_VIRTUAL_TERMINAL_INPUT|ENABLE_WINDOW_INPUT")
@@ -45,6 +54,25 @@
   (handle :pointer) (buffer :pointer) (length :uint32) (read :pointer))
 (cffi:defcfun ("WriteFile" %write-file) :int32
   (handle :pointer) (buffer :pointer) (count :uint32) (written :pointer) (overlapped :pointer))
+
+(cffi:defcfun ("CreateEventW" %create-event) :pointer
+  (security :pointer) (manual-reset :int) (initial-state :int) (name :pointer))
+(cffi:defcfun ("SetEvent" %set-event) :int (event :pointer))
+(cffi:defcfun ("ResetEvent" %reset-event) :int (event :pointer))
+(cffi:defcfun ("WaitForMultipleObjects" %wait-for-multiple-objects) :uint32
+  (count :uint32) (handles :pointer) (wait-all :int) (milliseconds :uint32))
+(cffi:defcfun ("SetStdHandle" %set-std-handle) :int (which :int32) (handle :pointer))
+(cffi:defcfun ("GetHandleInformation" %get-handle-information) :int
+  (handle :pointer) (flags :pointer))
+(cffi:defcfun ("SetHandleInformation" %set-handle-information) :int
+  (handle :pointer) (mask :uint32) (flags :uint32))
+(cffi:defcfun ("GetCurrentProcess" %get-current-process) :pointer)
+(cffi:defcfun ("DuplicateHandle" %duplicate-handle) :int
+  (from-process :pointer) (handle :pointer) (to-process :pointer) (result :pointer)
+  (access :uint32) (inherit :int) (options :uint32))
+(cffi:defcfun ("GetModuleHandleW" %get-module-handle) :pointer (name (:string :encoding :utf-16le)))
+(cffi:defcfun ("GetProcAddress" %get-proc-address) :pointer (module :pointer) (name :string))
+(cffi:defcfun ("LocalFree" %local-free) :pointer (memory :pointer))
 
 (defun %sys-error (operation code)
   (error 'tty-system-error :operation operation :code code
@@ -139,8 +167,31 @@ for the first failure. Every step is tried. Never signals."
           (bottom (cffi:mem-ref info :int16 16)))
       (values (1+ (- right left)) (1+ (- bottom top))))))
 
-(defun %os-wait-input (in seconds)
-  (= +wait-object-0+ (%wait-for-single-object in (max 0 (round (* seconds 1000))))))
+;;; The waker is an event that stays set until a read clears it.
+
+(defun %os-make-waker ()
+  (let ((event (%create-event (cffi:null-pointer) 1 0 (cffi:null-pointer))))
+    (when (cffi:null-pointer-p event) (%sys-error :create-event (%get-last-error)))
+    event))
+
+(defun %os-signal-waker (waker) (%set-event waker))
+
+(defun %os-clear-waker (waker) (%reset-event waker))
+
+(defun %os-close-waker (waker) (%close-handle waker))
+
+(defun %os-wait (in waker seconds)
+  "Wait up to SECONDS. → :INPUT when IN has records, else :WAKE when WAKER (may be
+NIL) was signalled, else NIL."
+  (cffi:with-foreign-object (handles :pointer 2)
+    (setf (cffi:mem-aref handles :pointer 0) in)
+    (when waker (setf (cffi:mem-aref handles :pointer 1) waker))
+    ;; Both signalled: the answer is the first one, the input.
+    (let ((n (%wait-for-multiple-objects (if waker 2 1) handles 0
+                                         (max 0 (round (* seconds 1000))))))
+      (cond ((= n +wait-object-0+) :input)
+            ((= n (1+ +wait-object-0+)) :wake)
+            ((= n +wait-failed+) (%sys-error :wait-for-multiple-objects (%get-last-error)))))))
 
 (defun %utf8-push (code out)
   (flet ((put (b) (vector-push-extend b out)))
@@ -204,3 +255,133 @@ TTY-SYSTEM-ERROR (see %WRITE-FULLY)."
                                  :write-file)
                    (incf off chunk))))))
   nil)
+
+;;; Standard error. Three places hold it, and each is moved to the file:
+;;; - the process's standard handle: new child processes and WriteFile callers;
+;;; - fd 2 of each C runtime that is loaded: stderr in C libraries (a library with
+;;;   a C runtime linked into it keeps its own and is not reached);
+;;; - the Lisp's own stream, which holds the old handle (SBCL).
+
+(cffi:defcstruct %security-attributes
+  (length :uint32) (descriptor :pointer) (inherit :int))
+
+(cffi:defcfun ("ConvertStringSecurityDescriptorToSecurityDescriptorW" %convert-sddl) :int
+  (text (:string :encoding :utf-16le)) (revision :uint32) (descriptor :pointer) (size :pointer))
+
+(defconstant +handle-inherit+ 1)
+(defconstant +handle-protect-from-close+ 2)
+
+(defun %open-to-append (path)
+  "Open PATH for appending, as an inheritable handle. A file made here has one
+access rule: everything for its owner (OW), nothing for others or from the
+directory. → the handle; signals TTY-STDERR-ERROR."
+  (cffi:with-foreign-objects ((descriptor :pointer)
+                              (security '(:struct %security-attributes)))
+    (when (zerop (%convert-sddl "D:P(A;;FA;;;OW)" 1 descriptor (cffi:null-pointer)))
+      (%stderr-error path :convert-security-descriptor (%get-last-error)))
+    (flet ((set-slot (slot value)
+             (setf (cffi:foreign-slot-value security '(:struct %security-attributes) slot)
+                   value)))
+      (set-slot 'length (cffi:foreign-type-size '(:struct %security-attributes)))
+      (set-slot 'descriptor (cffi:mem-ref descriptor :pointer))
+      (set-slot 'inherit 1))
+    (let* ((file (%create-file path
+                               #x100004  ; SYNCHRONIZE | FILE_APPEND_DATA
+                               7         ; others may read, write and delete it
+                               security
+                               4 #x80    ; OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL
+                               (cffi:null-pointer)))
+           (code (and (%invalid-handle-p file) (%get-last-error))))
+      (%local-free (cffi:mem-ref descriptor :pointer))
+      (when code (%stderr-error path :create-file code))
+      file)))
+
+(defun %duplicate (handle)
+  "→ an inheritable copy of HANDLE, or NIL."
+  (cffi:with-foreign-object (copy :pointer)
+    (let ((self (%get-current-process)))
+      (unless (zerop (%duplicate-handle self handle self copy 0 1 2)) ; DUPLICATE_SAME_ACCESS
+        (cffi:mem-ref copy :pointer)))))
+
+(defun %crt-call (crt name &rest arguments)
+  "Call the C runtime function NAME, all of whose arguments are ints."
+  (let ((function (%get-proc-address crt name)))
+    (ecase (length arguments)
+      (1 (cffi:foreign-funcall-pointer function () :int (first arguments) :int))
+      (2 (cffi:foreign-funcall-pointer function () :int (first arguments)
+                                                   :int (second arguments) :int)))))
+
+(defun %redirect-crt (crt file)
+  "Point fd 2 of the C runtime CRT at FILE. → the fd of the old one, or NIL when
+it has none."
+  (let ((saved (%crt-call crt "_dup" 2)))
+    (unless (minusp saved)
+      (let* ((copy (%duplicate file))
+             (fd (if copy
+                     (cffi:foreign-funcall-pointer (%get-proc-address crt "_open_osfhandle") ()
+                                                   :pointer copy :int 8 :int) ; _O_APPEND
+                     -1)))
+        (cond ((minusp fd)
+               (when copy (%close-handle copy))
+               (%crt-call crt "_close" saved)
+               nil)
+              (t (%crt-call crt "_dup2" fd 2)
+                 (%crt-call crt "_close" fd)
+                 saved))))))
+
+(defun %restore-crt (crt saved)
+  (%crt-call crt "_dup2" saved 2)
+  (%crt-call crt "_close" saved))
+
+(defstruct (%stderr-state (:constructor %make-stderr-state (old protected file)))
+  "OLD: the standard handle before. PROTECTED: whether it was protected from
+closing. CRTS: a list of (module . fd of the old one)."
+  old protected file (crts '()) (stream nil))
+
+(defun %protected-p (handle)
+  (cffi:with-foreign-object (flags :uint32)
+    (and (not (zerop (%get-handle-information handle flags)))
+         (logtest +handle-protect-from-close+ (cffi:mem-ref flags :uint32)))))
+
+(defun %protect (handle protected)
+  (%set-handle-information handle +handle-protect-from-close+
+                           (if protected +handle-protect-from-close+ 0)))
+
+(defun %os-redirect-stderr (path)
+  "Send standard error to PATH. → what %OS-RESTORE-STDERR needs."
+  (let ((file (%open-to-append path))
+        (old (%get-std-handle +std-error-handle+)))
+    (let ((state (%make-stderr-state old (%protected-p old) file)))
+      ;; _dup2 closes the handle that fd 2 had, but the Lisp and others go on
+      ;; using OLD: forbid closing it meanwhile.
+      (%protect old t)
+      (dolist (name '("ucrtbase.dll" "msvcrt.dll"))
+        (let* ((crt (%get-module-handle name))
+               (saved (unless (cffi:null-pointer-p crt) (%redirect-crt crt file))))
+          (when saved (push (cons crt saved) (%stderr-state-crts state)))))
+      ;; After the C runtimes: _dup2 sets the standard handle too.
+      (%set-std-handle +std-error-handle+ file)
+      #+sbcl
+      (setf (%stderr-state-stream state) sb-sys:*stderr*
+            sb-sys:*stderr* (sb-sys:make-fd-stream
+                             (cffi:pointer-address file)
+                             :name "standard error (file)" :output t :buffering :line
+                             ;; Not the old stream's: that is UTF-16 on a console.
+                             :external-format '(:utf-8 :replacement #\?)))
+      state)))
+
+(defun %os-restore-stderr (state)
+  "Undo %OS-REDIRECT-STDERR. Never signals."
+  #+sbcl (setf sb-sys:*stderr* (%stderr-state-stream state))
+  (loop for (crt . saved) in (%stderr-state-crts state)
+        do (%restore-crt crt saved))
+  (let ((old (%stderr-state-old state)))
+    (%set-std-handle +std-error-handle+ old)
+    (%protect old (%stderr-state-protected state)))
+  (%close-handle (%stderr-state-file state))
+  nil)
+
+(defun %os-screen (handle state)
+  "A handle stays what it was while standard error is redirected."
+  (declare (ignore state))
+  handle)

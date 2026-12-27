@@ -16,3 +16,18 @@
   (:report (lambda (c s)
              (format s "Terminal call ~(~A~) failed~@[ (code ~A)~]"
                      (tty-system-error-operation c) (tty-system-error-code c)))))
+
+(define-condition tty-stderr-error (tty-system-error)
+  ((path :initarg :path :reader tty-stderr-error-path
+         :documentation "The file named by the backend's :STDERR option."))
+  (:documentation "BACKEND-START could not send standard error to the file. Nothing
+was changed. Restart CONTINUE: start with standard error as it is.")
+  (:report (lambda (c s)
+             (format s "Standard error cannot go to ~A: ~(~A~) failed~@[ (code ~A)~]"
+                     (tty-stderr-error-path c) (tty-system-error-operation c)
+                     (tty-system-error-code c)))))
+
+(defun %stderr-error (path operation code)
+  (error 'tty-stderr-error
+         :path path :operation operation :code code
+         :cause (format nil "tui-backend-tty: ~(~A~) on ~A failed" operation path)))
