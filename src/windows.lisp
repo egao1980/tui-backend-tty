@@ -31,6 +31,8 @@
 (defconstant +input-record-size+ 20 "INPUT_RECORD")
 (defconstant +input-records+ 64)
 (defconstant +key-event+ 1)
+
+(defconstant +vk-menu+ #x12 "The Alt key.")
 (defconstant +window-buffer-size-event+ 4)
 (defconstant +write-chunk+ 4096)
 
@@ -209,9 +211,20 @@ NIL) was signalled, else NIL."
            (put (logior #x80 (logand (ash code -6) #x3F)))
            (put (logior #x80 (logand code #x3F)))))))
 
+(defun %record-character (record)
+  "→ the UTF-16 unit that the input record RECORD types, or 0. It is in the
+key-down record, except for a character composed with Alt and the numeric
+keypad: the release of Alt has that one. The console composes every character
+that no key gives, an emoji for one, a surrogate at a time."
+  (if (and (= (cffi:mem-ref record :uint16 0) +key-event+)
+           (or (/= 0 (cffi:mem-ref record :int32 4)) ; bKeyDown
+               (= (cffi:mem-ref record :uint16 10) +vk-menu+))) ; wVirtualKeyCode
+      (cffi:mem-ref record :uint16 14)  ; UnicodeChar
+      0))
+
 (defun %os-read (in state)
-  "ReadConsoleInputW → UTF-8 octets of the key-down characters; empty when
-only resize, key-up or other records arrived. A console has no EOF.
+  "ReadConsoleInputW → UTF-8 octets of the typed characters; empty when only
+resize records or keys without a character arrived. A console has no EOF.
 STATE is a cons whose car holds a high surrogate left from the last read."
   (let ((out (make-array 16 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
     (cffi:with-foreign-pointer (buf (* +input-records+ +input-record-size+))
@@ -219,21 +232,18 @@ STATE is a cons whose car holds a high surrogate left from the last read."
         (when (zerop (%read-console-input in buf +input-records+ n))
           (%sys-error :read-console-input (%get-last-error)))
         (dotimes (r (cffi:mem-ref n :uint32))
-          (let ((rec (cffi:inc-pointer buf (* r +input-record-size+))))
-            (when (and (= (cffi:mem-ref rec :uint16 0) +key-event+)
-                       (/= 0 (cffi:mem-ref rec :int32 4)))   ; bKeyDown
-              (let ((ch (cffi:mem-ref rec :uint16 14))        ; UnicodeChar
-                    (repeat (max 1 (cffi:mem-ref rec :uint16 8))))
-                (dotimes (i repeat)
-                  (let ((high (car state)))
-                    (cond ((zerop ch))
-                          ((<= #xD800 ch #xDBFF) (setf (car state) ch))
-                          ((and high (<= #xDC00 ch #xDFFF))
-                           (setf (car state) nil)
-                           (%utf8-push (+ #x10000 (ash (- high #xD800) 10) (- ch #xDC00)) out))
-                          ((<= #xDC00 ch #xDFFF))            ; lone low surrogate: drop
-                          (t (setf (car state) nil)
-                             (%utf8-push ch out)))))))))))
+          (let* ((rec (cffi:inc-pointer buf (* r +input-record-size+)))
+                 (ch (%record-character rec)))
+            (unless (zerop ch)
+              (dotimes (i (max 1 (cffi:mem-ref rec :uint16 8))) ; wRepeatCount
+                (let ((high (car state)))
+                  (cond ((<= #xD800 ch #xDBFF) (setf (car state) ch))
+                        ((and high (<= #xDC00 ch #xDFFF))
+                         (setf (car state) nil)
+                         (%utf8-push (+ #x10000 (ash (- high #xD800) 10) (- ch #xDC00)) out))
+                        ((<= #xDC00 ch #xDFFF)) ; lone low surrogate: drop
+                        (t (setf (car state) nil)
+                           (%utf8-push ch out))))))))))
     (coerce out '(simple-array (unsigned-byte 8) (*)))))
 
 (defun %os-write (out octets)

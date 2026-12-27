@@ -268,6 +268,72 @@ on Windows the time of day moves in larger ones."
     (tui:backend-stop b)
     (report :stopped :state (tty-state))))
 
+#+windows
+(progn
+  ;;; #14: key records put into this console's own input buffer. The console
+  ;;; treats them like typed keys.
+
+  (cffi:defcfun ("WriteConsoleInputW" %write-console-input) :int32
+    (handle :pointer) (records :pointer) (count :uint32) (written :pointer))
+
+  (defun put-keys (records)
+    "RECORDS: (<:DOWN or :UP> <virtual key> <UTF-16 unit> <control key state>)."
+    (let ((h (%create-file "CONIN$" #xC0000000 3 (cffi:null-pointer) 3 0 (cffi:null-pointer)))
+          (count (length records)))
+      (unwind-protect
+           (cffi:with-foreign-pointer (buffer (* 20 count))
+             (cffi:with-foreign-object (written :uint32)
+               (loop for (edge key unit state) in records
+                     for record = buffer then (cffi:inc-pointer record 20)
+                     do (setf (cffi:mem-ref record :uint32 0) 1 ; KEY_EVENT
+                              (cffi:mem-ref record :int32 4) (if (eq edge :down) 1 0)
+                              (cffi:mem-ref record :uint16 8) 1
+                              (cffi:mem-ref record :uint16 10) key
+                              (cffi:mem-ref record :uint16 12)
+                              (cffi:foreign-funcall "MapVirtualKeyW" :uint32 key :uint32 0 :uint32)
+                              (cffi:mem-ref record :uint16 14) unit
+                              (cffi:mem-ref record :uint32 16) state))
+               (when (or (zerop (%write-console-input h buffer count written))
+                         (/= count (cffi:mem-ref written :uint32)))
+                 (error "WriteConsoleInputW failed"))))
+        (%close-handle h))))
+
+  (defun read-all (backend)
+    "→ the octets that BACKEND gives until a read had to wait."
+    (loop for start = (now-ms)
+          for octets = (tui:backend-read backend :timeout 0.3)
+          append (coerce octets 'list)
+          until (and (zerop (length octets)) (<= 200 (ms-since start)))))
+
+  (defun alt-numpad (unit)
+    "What the console makes of a character that no key gives."
+    `((:down #x12 0 2)
+      (:down #x66 0 2) (:up #x66 0 2)
+      (:down #x63 0 2) (:up #x63 0 2)
+      (:up #x12 ,unit 0)))
+
+  (defun run-key-records ()
+    (cffi:load-foreign-library "user32.dll")
+    (let ((b (tty:make-tty-backend))
+          (z '((:down #x5A #x7A 0) (:up #x5A #x7A 0))))
+      (tui:backend-start b)
+      (unwind-protect
+           (flet ((try (key &rest steps)
+                    (report key :octets (loop for records in steps
+                                              do (put-keys records)
+                                              collect (read-all b)))))
+             (read-all b)
+             (try :letter z)
+             (try :alt-release '((:down #x12 0 2) (:up #x12 0 0)))
+             (try :alt-letter '((:down #x12 0 2) (:down #x41 #x61 2) (:up #x41 #x61 2)
+                                (:up #x12 0 0)))
+             (try :alt-numpad (alt-numpad #xE9))
+             (try :pair (append (alt-numpad #xD83C) (alt-numpad #xDF63) z))
+             (try :pair-in-two-reads (alt-numpad #xD83C) (alt-numpad #xDF63))
+             (try :lone-high (append (alt-numpad #xD83C) z (alt-numpad #xDF63) z))
+             (try :lone-low (append (alt-numpad #xDF63) z)))
+        (tui:backend-stop b)))))
+
 (defun main (mode report)
   "MODE: :STATE (report the terminal state only), :SIZE (TERMINAL-SIZE without
 a backend), :RUN (run the probe and report how it ended), :UNCAUGHT (run the
@@ -295,5 +361,6 @@ open)."
       (:noisy (guarded #'run-noisy))
       (:noisy-uncaught (run-noisy))
       (:noisy-on-stderr (guarded (lambda () (run-noisy :output 2))))
-      (:bad-stderr (guarded #'run-bad-stderr))))
+      (:bad-stderr (guarded #'run-bad-stderr))
+      #+windows (:key-records (guarded #'run-key-records))))
   (report :exit))
