@@ -297,3 +297,33 @@
       (ok (equal (state-key (state-of refused)) (state-key (state-of before))) "nothing changed"))
     (ok (report-value c :continued :active) "CONTINUE starts without the file")
     (ok (eql 0 (finish-child c)))))
+
+(deftest characters-outside-the-bmp-arrive
+  ;; #14. More records than one ReadConsoleInputW takes.
+  (with-child (c :run)
+    (wait-report c :started :timeout *startup-timeout*)
+    (let ((sushi (map 'string #'code-char #(#xF0 #x9F #x8D #xA3))))
+      (type-keys c (format nil "~A~A~A~A~A~A~A~Aq" sushi sushi sushi sushi sushi sushi sushi sushi)))
+    (ok (eql 0 (finish-child c)))
+    (ok (equal (loop repeat 8 collect '(#x1F363))
+               (loop for (key . plist) in (read-report (child-report c))
+                     for text = (getf plist :text)
+                     when (and (eq key :key) (not (equal text "q")))
+                       collect (map 'list #'char-code text)))
+        "every emoji once, whole")))
+
+#+windows
+(deftest the-character-of-an-alt-release
+  (with-child (c :key-records)
+    (loop for (key . octets)
+            in '((:letter (#x7A))
+                 (:alt-release ())
+                 (:alt-letter (#x1B #x61))
+                 (:alt-numpad (#xC3 #xA9))
+                 (:pair (#xF0 #x9F #x8D #xA3 #x7A))
+                 (:pair-in-two-reads () (#xF0 #x9F #x8D #xA3))
+                 (:lone-high (#x7A #x7A))
+                 (:lone-low (#x7A)))
+          do (let ((got (report-value c key :octets)))
+               (ok (equal octets got) (format nil "~(~A~): ~S" key got))))
+    (ok (eql 0 (finish-child c)))))
