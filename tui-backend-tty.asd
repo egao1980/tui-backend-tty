@@ -1,9 +1,11 @@
 (defsystem "tui-backend-tty"
-  :version "0.1.1"
+  :version "0.1.2"
   :description "tui-protocol backend on the real terminal: termios raw mode and SIGWINCH (Unix), console VT mode (Windows), CFFI into the system libraries"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ("tui-protocol" "cffi" "bordeaux-threads")
+  :depends-on ("tui-protocol" "cffi" "bordeaux-threads"
+               ;; 0.9.0: :winch; 0.15.0: exit hooks safe from several threads
+               (:version "process-protocol" "0.15.0"))
   :serial t
   :pathname "src"
   :components ((:file "package")

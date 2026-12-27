@@ -22,6 +22,30 @@
   (ok (subtypep 'tty:tty-not-a-terminal 'tui:tui-backend-error))
   (ok (subtypep 'tty:tty-system-error 'tui:tui-backend-error)))
 
+;;; #6: no child and no terminal, so this runs on every Lisp.
+
+#-(or windows win32)
+(deftest sigwinch-moves-the-generation
+  (let ((before (stack-process:get-signal :winch))
+        (generation tui-backend-tty::*resize-generation*))
+    (tui-backend-tty::%install-watcher)
+    (unwind-protect
+         (progn
+           (stack-process:raise-signal :winch)
+           (ok (loop repeat 200
+                     thereis (/= generation tui-backend-tty::*resize-generation*)
+                     do (sleep 0.02))))
+      (tui-backend-tty::%remove-watcher))
+    (ok (eql before (stack-process:get-signal :winch)) "the last stop puts the handler back")))
+
+(deftest exit-hook-comes-and-goes
+  (let ((b (tui-backend-tty:make-tty-backend))
+        (before (stack-process:exit-hooks)))
+    (tui-backend-tty::%install-exit-hook b)
+    (ok (= (1+ (length before)) (length (stack-process:exit-hooks))))
+    (tui-backend-tty::%remove-exit-hook b)
+    (ok (equal before (stack-process:exit-hooks)))))
+
 ;;; Contract. These fail until the backend is implemented.
 
 (deftest stdin-not-a-tty-signals-the-condition
