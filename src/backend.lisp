@@ -67,46 +67,46 @@ signals for a non-terminal."
 (defvar *resize-generation* 0)
 (defvar *watchers* 0)
 (defvar *previous-sigwinch* nil
-  "What SB-SYS:ENABLE-INTERRUPT returned when the watcher was installed.")
+  "What STACK-PROCESS:GET-SIGNAL gave when the watcher was installed.")
 (defvar *watch-lock* (bt2:make-lock :name "tui-backend-tty sigwinch"))
 
 (defconstant +read-slice+ 0.05d0
   "Longest single wait in BACKEND-READ, in seconds (the brief allows 0.1).")
 
-#+(and sbcl (not (or windows win32)))
-(defun %sigwinch-handler (signal info context)
-  (declare (ignore signal info context))
+(defun %note-resize (signum)
+  (declare (ignore signum))
   (setf *resize-generation* (logand (1+ *resize-generation*) most-positive-fixnum)))
 
 (defun %install-watcher ()
   (bt2:with-lock-held (*watch-lock*)
     (when (= 1 (incf *watchers*))
-      #+(and sbcl (not (or windows win32)))
-      (setf *previous-sigwinch*
-            (sb-sys:enable-interrupt sb-unix:sigwinch #'%sigwinch-handler))))
+      #-(or windows win32)
+      (when (stack-process:signals-supported-p)
+        (setf *previous-sigwinch* (stack-process:get-signal :winch))
+        (stack-process:set-signal :winch #'%note-resize))))
   nil)
 
 (defun %remove-watcher ()
   (bt2:with-lock-held (*watch-lock*)
     (when (and (plusp *watchers*) (zerop (decf *watchers*)))
-      #+(and sbcl (not (or windows win32)))
-      (sb-sys:enable-interrupt sb-unix:sigwinch (or *previous-sigwinch* :default))
-      (setf *previous-sigwinch* nil)))
+      (let ((previous (shiftf *previous-sigwinch* nil)))
+        (when previous
+          (stack-process:set-signal :winch previous)))))
   nil)
 
 ;;; ------------------------------------------------------------------
 ;;; Exit hook
 
 (defun %install-exit-hook (b)
-  (let ((hook (lambda () (when (%active b) (%teardown b)))))
-    (setf (%exit-hook b) hook)
-    #+sbcl (push hook sb-ext:*exit-hooks*)
-    nil))
+  (when (stack-process:exit-hooks-supported-p)
+    (setf (%exit-hook b)
+          (stack-process:add-exit-hook (lambda () (when (%active b) (%teardown b))))))
+  nil)
 
 (defun %remove-exit-hook (b)
   (let ((hook (shiftf (%exit-hook b) nil)))
     (when hook
-      #+sbcl (setf sb-ext:*exit-hooks* (remove hook sb-ext:*exit-hooks*))))
+      (stack-process:remove-exit-hook hook)))
   nil)
 
 ;;; ------------------------------------------------------------------
